@@ -982,7 +982,8 @@ function render() {
     overlay = TL.arr ? L.imageOverlay(TL.url || BLANK, D.tflood.bounds, { opacity: +opacity.value, className: 'pix' }).addTo(map) : null;
     if (overlay) applyClip(D.tflood.bounds);
     if (overlay) cbSet('hist', { t: '淹没时间', symbols: [[TL_NEW_C, `近 ${TL_NEW} h 新增淹没`], [TL_OLD_C, '更早已淹没']] });
-    tlDraw(); renderPoints(); renderOpinions(); return;
+    tlDraw(); vecApply(tlOn()); renderPoints(); renderOpinions(); return;   // 时间轴在“全过程”时可显示为淹没范围矢量
+
   }
   const def = D.layers.find(l => l.id === (isNc() ? kind : lid(scen, kind)));
   const useFt = tab === 'flood' && kind === 'hmax' && ftOn();          // 反演时间轴：该时刻水深帧
@@ -1083,7 +1084,11 @@ function tlCursor() {
   l.style.display = on ? '' : 'none';
   const x = ((tab === 'flood' ? FT.t : TL.t) ?? 0) * 330 / D.rain.hourly.length; l.setAttribute('x1', x); l.setAttribute('x2', x);
 }
-function tlSet(t) { TL.t = Math.max(0, Math.min(tlN(), t)); tlRange.value = TL.t; tlDraw(); renderOpinions(); }
+function tlSet(t) {
+  const was = tlOn(); TL.t = Math.max(0, Math.min(tlN(), t)); tlRange.value = TL.t;
+  if (was !== tlOn() && VEC && VEC.on) return render();    // 进出“全过程”：矢量与栅格切换
+  tlDraw(); renderOpinions();
+}
 function tlDraw() {
   if (!TL.arr || tab !== 'opinion') return;
   const T = D.tflood, t = TL.t, a = TL.arr, c = TL.canvas, d = tlTime(t);
@@ -1633,22 +1638,42 @@ function opFromObj(r) {
   o.lat = +o.lat; o.lng = +o.lng;
   return o;
 }
+function opMerge(text, csv) {                             // 解析 CSV / JSON 并并入 posts；与已有及本文件内重复均去掉
+  let recs;
+  if (csv) {
+    const rows = parseCsvFull(text), head = rows.shift().map(h => h.trim().toLowerCase());
+    recs = rows.map(r => opFromObj(Object.fromEntries(head.map((h, i) => [h, r[i]]))));
+  } else {
+    const j = JSON.parse(text);
+    recs = (j.type === 'FeatureCollection' ? j.features.map(ft => ({ ...ft.properties, lng: ft.geometry.coordinates[0], lat: ft.geometry.coordinates[1] })) : j)
+      .map(r => opFromObj(Object.fromEntries(Object.entries(r).map(([k, v]) => [k.toLowerCase(), v]))));
+  }
+  const ok = recs.filter(o => isFinite(o.lat) && isFinite(o.lng) && o.lat && o.content && !isNaN(pTime(o.time)));
+  const seen = new Set(posts.map(o => o.time + '|' + o.content));
+  const add = ok.filter(o => { const k = o.time + '|' + o.content; if (seen.has(k)) return false; seen.add(k); return true; });
+  posts = posts.concat(add); opSave();
+  return { recs, ok, add };
+}
+// 默认舆情：每个浏览器第一次打开时并入 舆情数据/公开报道洪涝点.csv（2023—2025 公开报道），之后“清空”不再自动加回
+const OP_SEED = '舆情数据/公开报道洪涝点.csv', OP_SEED_KEY = 'flood_viewer_opinion_seed_v1';
+let OP_SEEDING = null;
+async function opSeed() {
+  try { if (localStorage.getItem(OP_SEED_KEY)) return; } catch (e) { return; }
+  try {
+    const text = await new Promise((res, rej) => {                  // 用 XHR：直接双击打开（file://）时也能读
+      const x = new XMLHttpRequest(); x.open('GET', OP_SEED + '?t=' + Date.now());
+      x.onload = () => (x.status === 200 || (x.status === 0 && x.responseText)) ? res(x.responseText) : rej(x.status); x.onerror = rej; x.send();
+    });                                                             // 读不到（加密版、包里没有）时不处理，下次再试
+    const { add } = opMerge(text, true);
+    localStorage.setItem(OP_SEED_KEY, new Date().toISOString());
+    if (add.length && D) { renderEvent(); renderOpinions(); }       // 数据集还没打开时，打开后自然会画出
+  } catch (e) { }
+}
 opIn.onchange = async () => {
   const f = opIn.files[0]; if (!f) return;
   try {
-    const text = await f.text(); let recs;
-    if (/\.csv$/i.test(f.name)) {
-      const rows = parseCsvFull(text), head = rows.shift().map(h => h.trim().toLowerCase());
-      recs = rows.map(r => opFromObj(Object.fromEntries(head.map((h, i) => [h, r[i]]))));
-    } else {
-      const j = JSON.parse(text);
-      recs = (j.type === 'FeatureCollection' ? j.features.map(ft => ({ ...ft.properties, lng: ft.geometry.coordinates[0], lat: ft.geometry.coordinates[1] })) : j)
-        .map(r => opFromObj(Object.fromEntries(Object.entries(r).map(([k, v]) => [k.toLowerCase(), v]))));
-    }
-    const ok = recs.filter(o => isFinite(o.lat) && isFinite(o.lng) && o.lat && o.content && !isNaN(pTime(o.time)));
-    const seen = new Set(posts.map(o => o.time + '|' + o.content));
-    const add = ok.filter(o => { const k = o.time + '|' + o.content; if (seen.has(k)) return false; seen.add(k); return true; });   // 与已有及本文件内重复均去掉
-    posts = posts.concat(add); opSave(); renderEvent(); renderOpinions();
+    const { recs, ok, add } = opMerge(await f.text(), /\.csv$/i.test(f.name));
+    renderEvent(); renderOpinions();
     alert(`导入 ${add.length} 条` + (ok.length - add.length ? `，重复 ${ok.length - add.length} 条` : '') + (recs.length - ok.length ? `，缺时间/坐标/内容跳过 ${recs.length - ok.length} 条` : ''));
   } catch (e) { alert('导入失败：' + e.message); }
   opIn.value = '';
@@ -2655,7 +2680,7 @@ function scDraw() {
       + (c.hourly ? `<td class="num" title="逐小时预报过程，合计 ${c.mm} mm">${c.mm}<span style="font-size:11px;color:#888"> 逐时</span></td>` : `<td class="num"><input type="number" min="1" max="1200" step="10" value="${c.mm}" data-k="mm"></td>`)
       + `<td class="num"><input type="number" min="1" max="80" step="1" value="${c.r_km}" data-k="r_km" title="${c.poly ? '边缘过渡宽度：边界外这么远处降为区内的 10%' : '半径：该处降为中心的 10%'}"></td><td class="num"><input type="number" min="0" max="72" step="1" value="${c.offset_h}" data-k="offset_h"></td>`
       + `<td><select data-z>${Object.entries(SC_ZONE).map(([k, v]) => `<option value="${k}"${(c.zone || 'II') === k ? ' selected' : ''}>${v}</option>`).join('')}</select></td><td class="del" title="删除">✕</td>`;
-    tr.querySelectorAll('input').forEach(inp => inp.onchange = () => { if (inp.dataset.k === 'mm' && c.h6) c.h6 = +(c.h6 * +inp.value / c.mm).toFixed(1); c[inp.dataset.k] = +inp.value; if (SC.mode === 'synth') SC.synEdited = true; if (c.band) SC.imgEdited = true; scDraw(); });
+    tr.querySelectorAll('input').forEach(inp => inp.onchange = () => { if (inp.dataset.k === 'mm' && c.h6) c.h6 = +(c.h6 * +inp.value / c.mm).toFixed(1); c[inp.dataset.k] = inp.dataset.k === 'offset_h' ? Math.min(72, Math.max(0, Math.round(+inp.value || 0))) : +inp.value; if (inp.dataset.k === 'offset_h') inp.value = c.offset_h; if (SC.mode === 'synth') SC.synEdited = true; if (c.band) SC.imgEdited = true; scDraw(); });
     tr.querySelector('[data-z]').onchange = e => { c.zone = e.target.value; c.zoneSet = true; scDraw(); };
     tr.querySelector('.del').onclick = () => { SC.centers.splice(i, 1); scDraw(); };
     tr.querySelector('td').onclick = () => map.setView([c.lat, c.lng], Math.max(map.getZoom(), 10));
@@ -3113,7 +3138,14 @@ imGo.onclick = () => {
   const it = IM.item, st = imStart.value ? imStart.value.replace('T', ' ') : null, hrs = +imHours.value || it.hours || 24;
   // 2026-11-21：多张图（第 1、2、3 天）叠加——只替换本图的雨区；没有有效时段或时长不同的旧雨区不叠加
   const same = c => c.band && c.img && c.t0 && st && SC.imgDur === hrs;
-  const old = SC.centers.filter(c => !c.band || (same(c) && c.img !== it.id)), n0 = old.length;
+  // 2026-11-30：叠加的各图开始时刻须在 72 h 内（模型雨团开始时刻上限 72 h）；换了别的日期 / 年份的图，旧图雨区换掉，不再叠出几千小时的开始时刻
+  const hAbs = t => Math.abs(new Date(t.replace(' ', 'T')) - new Date(st.replace(' ', 'T'))) / 3600e3;
+  let oi = SC.centers.filter(c => same(c) && c.img !== it.id && hAbs(c.t0) <= 72);
+  const tms = () => [st, ...oi.map(c => c.t0)].map(t => new Date(t.replace(' ', 'T')).getTime());
+  while (oi.length && (Math.max(...tms()) - Math.min(...tms())) / 3600e3 > 72) { const far = Math.max(...oi.map(c => hAbs(c.t0))); oi = oi.filter(c => hAbs(c.t0) < far); }
+  const gone = new Set(SC.centers.filter(c => c.band && c.img && c.img !== it.id && !oi.includes(c)).map(c => c.img)).size;
+  if (gone) notes.push(`另 ${gone} 张图的开始时刻与本图相差超过 72 h 或时长不同，已换成本图的雨区`);
+  const old = SC.centers.filter(c => !c.band || oi.includes(c)), n0 = old.length;
   SC.centers = [...old, ...keep.slice(0, 24 - n0).map(x => { const [la, lo] = scPolyCen(x.r); return { poly: x.r, ...(x.holes.length ? { holes: x.holes } : {}), lat: la, lng: lo, mm: IM_VAL(x.k, val), r_km: 3, offset_h: 0, zone: scZoneDefault(la, lo), band: IM_CLS[x.k - 1].t, img: it.id, t0: st }; })];
   SC.imgDur = hrs; SC.imgSrcs = { ...(SC.imgSrcs || {}) }; Object.keys(SC.imgSrcs).forEach(k => { if (!SC.centers.some(c => c.img === k)) delete SC.imgSrcs[k]; });
   SC.imgSrcs[it.id] = { name: IM_PL[it.product] || it.name || it.product, st, issued: it.page_time || it.stamp || '' };
@@ -4134,8 +4166,8 @@ function vecBind(el) {
 async function vecApply(useFt) {                          // render 末尾调用（反演、文物栏的历史场次）
   if (!VEC) return false;
   const request = ++VEC.request;
-  const vk = VEC_OF_KIND[kind]; if (vk) VEC.kind = vk;
-  const hs = vk && D && (tab === 'flood' || tab === 'heritage') && !isLive() ? vecHistSrc(`${D.id}_${scen}`, vk) : null;
+  const vk = tab === 'opinion' ? 'flood' : VEC_OF_KIND[kind]; if (vk) VEC.kind = vk;   // 舆情页只有淹没范围
+  const hs = vk && D && (tab === 'flood' || tab === 'heritage' || tab === 'opinion') && !isLive() ? vecHistSrc(`${D.id}_${tab === 'opinion' ? 'S1' : scen}`, vk) : null;   // 舆情时间轴固定用 S1（prepare_timeline.py）
   const key = hs && hs[0], avail = !!(!ENCRYPTED && hs);
   vecRow.style.display = 'none';                          // 开关已移到地图右上角（与文物点位同一控件）；.row 的 display 会盖过 hidden
   if (!isLive()) vecGlbSync(avail, VEC.on, vk);
@@ -4382,7 +4414,7 @@ rvIn.onchange = async () => {
   rvIn.value = '';
 };
 
-function boot() { fillDatasets(); setTab('flood'); openDataset(IDX[0].id); }
+function boot() { fillDatasets(); setTab('flood'); OP_SEEDING = opSeed(); openDataset(IDX[0].id); }
 if (!ENCRYPTED) boot();
 else (async () => {
   const saved = sessionStorage.getItem('flood_key');
