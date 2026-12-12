@@ -4429,5 +4429,12 @@ else (async () => {
   };
 })();
 </script>
+<script>
+// 整点时间框（step=3600）：浏览器选择器会带上当前分钟，提交时被拦；一律向下取到整点。
+['input', 'change'].forEach(type => document.addEventListener(type, e => {
+  const t = e.target, v = t.value || '';
+  if (t.type === 'datetime-local' && t.step === '3600' && /^\d{4}-\d\d-\d\dT\d\d:(?!00$)/.test(v)) t.value = v.slice(0, 14) + '00';
+}, true));
+</script>
 </body>
 </html>
